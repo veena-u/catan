@@ -1,0 +1,18 @@
+[package]
+name = "catan-web"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+catan = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+
+# Its own workspace, so the engine's workspace is left untouched.
+[workspace]

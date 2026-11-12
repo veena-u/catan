@@ -39,6 +39,10 @@ pub struct Leaf {
     pub observation: [u8; OBSERVATION_BYTES],
     pub mask: [u64; MASK_WORDS],
     pub hidden: [[u8; 10]; MAX_PLAYERS - 1],
+    /// Whether someone other than the root's player decides here, and in which imagined world: so the caller can
+    /// play the opponents with other networks than the one searching.
+    pub opponent: bool,
+    pub world: u8,
 }
 
 pub struct Outcome {
@@ -112,7 +116,14 @@ struct Tree {
     edges: Vec<Edge>,
     path: Vec<u32>,
     branch: (usize, usize),
-    pending: Option<Pending>,
+    /// Simulations waiting for the network, each with its path and root branch. Within one sweep of sequential
+    /// halving every considered move gets one simulation into its own subtrees, so a whole sweep can wait at once.
+    pending: Vec<(Pending, Vec<u32>, (usize, usize))>,
+    /// Per root move, simulations into it that are waiting for the network, and per move and world.
+    inflight: Vec<u32>,
+    inflight_slots: Vec<u32>,
+    /// Per simulation, the sequential-halving phase it belongs to (how many moves are still considered).
+    phases: Vec<u32>,
     done: u32,
     rng: Rng,
 }
@@ -187,6 +198,15 @@ impl Search {
         self.trees[root].outcome()
     }
 
+    /// A searched root's moves with their visits and the root player's mean value through each (None where a move
+    /// was not visited), and the network's own value of the root: everything an improved policy is made from, for
+    /// building training targets after the fact. None where the root was not searched.
+    pub fn root_stats(&self, root: usize) -> Option<(Vec<u16>, Vec<u32>, Vec<Option<f32>>, f32)> {
+        let tree = &self.trees[root];
+        (tree.expanded && tree.searchable && tree.done > 0)
+            .then(|| (tree.actions.clone(), tree.visits.clone(), tree.root_q(), tree.raw[tree.observer.index()]))
+    }
+
     pub fn visits(&self, root: usize) -> u32 {
         self.trees[root].done
     }
@@ -226,61 +246,110 @@ impl Tree {
             edges: Vec::new(),
             path: Vec::new(),
             branch: (0, 0),
-            pending: None,
+            pending: Vec::new(),
+            inflight: Vec::new(),
+            inflight_slots: Vec::new(),
+            phases: Vec::new(),
             done: 0,
             rng,
         }
     }
 
     fn next_leaves(&mut self, config: &Config) -> Vec<Leaf> {
-        assert!(self.pending.is_none(), "a leaf is still waiting for the network");
+        assert!(self.pending.is_empty(), "a leaf is still waiting for the network");
         if !self.expanded {
-            self.pending = Some(Pending::Root);
+            self.pending.push((Pending::Root, Vec::new(), (0, 0)));
             return vec![leaf(&self.root, self.observer)];
         }
         if !self.searchable {
             return Vec::new();
         }
-        while self.done < config.simulations {
-            match self.simulate() {
+        let mut leaves = Vec::new();
+        let mut phase = None;
+        let k = self.worlds.len();
+        while self.done + self.inflight.iter().sum::<u32>() < config.simulations {
+            // A round stays within one phase of sequential halving: which moves go on to the next is decided only
+            // once every result of this one is in. Within a phase the moves are set, and each simulation of a move
+            // goes to the world it has visited least, so they can all wait together until one would go back into a
+            // world's tree that is still waiting.
+            let a = self.choose_root();
+            let now = self.phase_now();
+            if phase.is_some_and(|p| p != now) {
+                break;
+            }
+            phase = Some(now);
+            let w = (0..k).min_by_key(|&w| self.world_visits[a * k + w] + self.inflight_slots[a * k + w]).expect("at least one world");
+            if self.inflight_slots[a * k + w] > 0 {
+                break;
+            }
+            match self.simulate(a, w) {
                 Some(Pending::Node(id)) => {
-                    self.pending = Some(Pending::Node(id));
-                    return vec![self.decision_leaf(id)];
+                    leaves.push(self.decision_leaf(id));
+                    self.wait(Pending::Node(id), a);
                 }
                 Some(Pending::Outcomes(id, children)) => {
-                    let leaves = children.iter().map(|&c| self.decision_leaf(c)).collect();
-                    self.pending = Some(Pending::Outcomes(id, children));
-                    return leaves;
+                    leaves.extend(children.iter().map(|&c| self.decision_leaf(c)));
+                    self.wait(Pending::Outcomes(id, children), a);
                 }
                 _ => {}
             }
         }
-        Vec::new()
+        leaves
+    }
+
+    fn phase_now(&self) -> u32 {
+        let simulation: u32 = self.visits.iter().sum::<u32>() + self.inflight.iter().sum::<u32>();
+        self.phases[(simulation as usize).min(self.phases.len() - 1)]
+    }
+
+    fn wait(&mut self, pending: Pending, a: usize) {
+        self.inflight[a] += 1;
+        self.inflight_slots[self.branch.0 * self.worlds.len() + self.branch.1] += 1;
+        self.pending.push((pending, std::mem::take(&mut self.path), self.branch));
     }
 
     fn decision_leaf(&self, id: u32) -> Leaf {
         let node = &self.nodes[id as usize];
         let Kind::Decision(actor) = node.kind else { unreachable!("only decisions wait for the network") };
-        leaf(&node.state, actor)
+        Leaf { opponent: actor != self.observer, world: self.branch.1 as u8, ..leaf(&node.state, actor) }
     }
 
     fn expand(&mut self, log_probs: &[&[f32; ACTIONS]], values: &[&[f32; MAX_PLAYERS]]) {
-        match self.pending.take().expect("a leaf was waiting") {
-            Pending::Root => self.expand_root(&log_probs[0][..], &values[0][..]),
-            Pending::Node(id) => {
-                self.open(id, &log_probs[0][..], &values[0][..]);
-                let raw = self.nodes[id as usize].raw;
-                self.backup(raw);
+        assert!(!self.pending.is_empty(), "a leaf was waiting");
+        let mut row = 0;
+        for (pending, path, branch) in std::mem::take(&mut self.pending) {
+            let rows = match &pending {
+                Pending::Outcomes(_, children) => children.len(),
+                _ => 1,
+            };
+            let (log_probs, values) = (&log_probs[row..row + rows], &values[row..row + rows]);
+            row += rows;
+            if let Pending::Root = pending {
+                self.expand_root(&log_probs[0][..], &values[0][..]);
+                continue;
             }
-            Pending::Outcomes(id, children) => {
-                for ((&child, lp), v) in children.iter().zip(log_probs).zip(values) {
-                    self.open(child, &lp[..], &v[..]);
+            self.path = path;
+            self.branch = branch;
+            self.inflight[branch.0] -= 1;
+            self.inflight_slots[branch.0 * self.worlds.len() + branch.1] -= 1;
+            match pending {
+                Pending::Node(id) => {
+                    self.open(id, &log_probs[0][..], &values[0][..]);
+                    let raw = self.nodes[id as usize].raw;
+                    self.backup(raw);
                 }
-                self.settle_exact(id, 0);
-                let value = self.expected(id);
-                self.backup(value);
+                Pending::Outcomes(id, children) => {
+                    for ((&child, lp), v) in children.iter().zip(log_probs).zip(values) {
+                        self.open(child, &lp[..], &v[..]);
+                    }
+                    self.settle_exact(id, 0);
+                    let value = self.expected(id);
+                    self.backup(value);
+                }
+                Pending::Root => unreachable!(),
             }
         }
+        assert_eq!(row, log_probs.len(), "one evaluation per waiting leaf");
     }
 
     fn players(&self) -> usize {
@@ -296,6 +365,8 @@ impl Tree {
         self.gumbel = (0..self.actions.len()).map(|_| if noise { gumbel(&mut self.rng) } else { 0.0 }).collect();
         let n = self.actions.len();
         self.visits = vec![0; n];
+        self.inflight = vec![0; n];
+        self.inflight_slots = vec![0; n * self.worlds.len()];
         self.total = vec![[0.0; MAX_PLAYERS]; n];
         self.subtrees = vec![NONE; n * self.worlds.len()];
         self.world_visits = vec![0; n * self.worlds.len()];
@@ -380,10 +451,8 @@ impl Tree {
         sum.map(|s| if mass > 0.0 { s / mass } else { 0.0 })
     }
 
-    fn simulate(&mut self) -> Option<Pending> {
-        let a = self.choose_root();
+    fn simulate(&mut self, a: usize, w: usize) -> Option<Pending> {
         let k = self.worlds.len();
-        let w = (0..k).min_by_key(|&w| self.world_visits[a * k + w]).expect("at least one world");
         self.branch = (a, w);
         self.path.clear();
         let slot = a * k + w;
@@ -502,18 +571,20 @@ impl Tree {
     fn choose_root(&mut self) -> usize {
         if self.schedule.is_empty() {
             let considered = self.considered.min(self.actions.len());
-            self.schedule = considered_visits(considered, self.simulations);
+            (self.schedule, self.phases) = halving(considered, self.simulations);
         }
-        let simulation: u32 = self.visits.iter().sum();
+        // Waiting simulations count toward the schedule, but not toward the Q-values, which they have not brought back yet.
+        let counted: Vec<u32> = self.visits.iter().zip(&self.inflight).map(|(v, f)| v + f).collect();
+        let simulation: u32 = counted.iter().sum();
         let wanted = self.schedule[(simulation as usize).min(self.schedule.len() - 1)];
         let completed = self.completed(self.raw[self.observer.index()], &self.logits, &self.visits, &self.root_q());
-        self.score(wanted, &completed)
+        self.score(wanted, &completed, &counted)
     }
 
-    fn score(&self, wanted: u32, completed: &[f32]) -> usize {
+    fn score(&self, wanted: u32, completed: &[f32], visits: &[u32]) -> usize {
         let top = self.logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         argmax((0..self.actions.len()).map(|i| {
-            if self.visits[i] == wanted {
+            if visits[i] == wanted {
                 (self.gumbel[i] + self.logits[i] - top + completed[i]).max(-1e9)
             } else {
                 f32::NEG_INFINITY
@@ -563,7 +634,7 @@ impl Tree {
         }
         policy[usize::from(OFFER)] += self.offer;
         let most = self.visits.iter().copied().max().unwrap_or(0);
-        let best = self.score(most, &completed);
+        let best = self.score(most, &completed, &self.visits);
         Outcome { policy, action: Some(self.actions[best]), value: q[best].unwrap_or(self.raw[seat]) }
     }
 }
@@ -579,7 +650,7 @@ fn leaf(state: &State, actor: Player) -> Leaf {
             hidden[k][5 + r] = state.dev_cards(other, DevCard::ALL[r]);
         }
     }
-    Leaf { observation, mask: state.legal_actions().words(), hidden }
+    Leaf { observation, mask: state.legal_actions().words(), hidden, opponent: false, world: 0 }
 }
 
 fn absolute(relative: &[f32], actor: Player, players: usize) -> [f32; MAX_PLAYERS] {
@@ -651,21 +722,28 @@ fn completed_q(raw: f32, logits: &[f32], visits: &[u32], q: &[Option<f32>], valu
 /// For each simulation, how many visits the root action it goes to must already have: sequential halving
 /// (mctx's `get_sequence_of_considered_visits`).
 pub fn considered_visits(considered: usize, simulations: u32) -> Vec<u32> {
+    halving(considered, simulations).0
+}
+
+/// The sequence of `considered_visits`, and for each simulation its phase: how many moves are still considered.
+fn halving(considered: usize, simulations: u32) -> (Vec<u32>, Vec<u32>) {
     if considered <= 1 {
-        return (0..simulations).collect();
+        return ((0..simulations).collect(), vec![1; simulations as usize]);
     }
     let log2 = (considered as f64).log2().ceil() as u32;
-    let (mut sequence, mut visits, mut kept) = (Vec::new(), vec![0u32; considered], considered);
+    let (mut sequence, mut phases, mut visits, mut kept) = (Vec::new(), Vec::new(), vec![0u32; considered], considered);
     while sequence.len() < simulations as usize {
         let extra = (simulations / (log2 * kept as u32)).max(1);
         for _ in 0..extra {
             sequence.extend_from_slice(&visits[..kept]);
+            phases.extend(std::iter::repeat(kept as u32).take(kept));
             visits[..kept].iter_mut().for_each(|v| *v += 1);
         }
         kept = (kept / 2).max(2);
     }
     sequence.truncate(simulations as usize);
-    sequence
+    phases.truncate(simulations as usize);
+    (sequence, phases)
 }
 
 #[cfg(test)]

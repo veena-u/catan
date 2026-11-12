@@ -240,3 +240,18 @@ fn an_exact_search_spends_its_whole_budget_too() {
         }
     }
 }
+
+#[test]
+fn a_whole_phase_of_simulations_waits_for_the_network_together() {
+    // 8 moves considered with 64 simulations: halving phases of 8, 4 and 2 moves, each simulation of a move in the
+    // world it has visited least. With 4 worlds a round can hold up to 4 sweeps of a phase.
+    let buffer = played(2, 24, 150, 9);
+    let roots: Vec<State> = (0..buffer.len()).map(|g| *buffer.state(g)).collect();
+    let config = Config { simulations: 64, worlds: 4, considered: 8, noise: true, value_scale: 0.1, rescale: true, exact: false };
+    let mut search = Search::new(&roots, config, 3);
+    let rounds = run_uniform(&mut search);
+    assert!(rounds < config.simulations / 4, "{rounds} rounds for {} simulations", config.simulations);
+    // 64 / (3 halvings × 8 moves) = 2 sweeps of all 8 moves first, then the 4 best.
+    let phases = halving(8, 64).1;
+    assert_eq!((&phases[..16], phases[16]), (&[8; 16][..], 4));
+}

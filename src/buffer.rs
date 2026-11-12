@@ -420,7 +420,8 @@ fn mix(seed: u64, k: u64) -> u64 {
 
 pub(crate) fn parallel<A: Send, B: Send>(a: &mut [A], b: &mut [B], work: impl Fn(&mut [A], &mut [B], usize) + Sync) {
     let threads = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let chunk = a.len().div_ceil(threads).max(256);
+    // Even a few heavy items (a search tree each) are worth a thread apiece.
+    let chunk = a.len().div_ceil(threads).max(1);
     if chunk >= a.len() {
         work(a, b, 0);
         return;

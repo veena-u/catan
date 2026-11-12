@@ -15,12 +15,18 @@ from .model import device, load, load_critics
 from .trades import Judge
 
 @torch.no_grad()
-def run(search, model, at, autocast=False, critics=None):
-    """Answer the search's questions with the network until every root is done, and return its result."""
+def run(search, model, at, autocast=False, critics=None, opponents=None):
+    """Answer the search's questions with the network until every root is done, and return its result. With
+    `opponents`, the moves of everyone but the searching player come from those networks instead, one per imagined
+    world, so the search finds moves that hold up against several players rather than against a copy of itself;
+    every position is still valued by `model`."""
     while True:
         obs, masks, hidden, _ = search.leaves()
         if len(obs) == 0:
             return search.result()
+        if opponents:
+            theirs, world = search.leaf_info()
+            owner = np.where(theirs, world.astype(np.int64) % len(opponents), -1)
         # In pieces: an exact search asks about every outcome of a roll at once, which can be many positions per root.
         parts = []
         for start in range(0, len(obs), CHUNK):
@@ -30,7 +36,16 @@ def run(search, model, at, autocast=False, critics=None):
                 if critics is not None:
                     values = critics.privileged(summary, torch.from_numpy(hidden[piece]).to(at))
             parts.append((log_probs.float().cpu().numpy(), values.float().cpu().numpy()))
-        search.expand(np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]))
+        log_probs = np.concatenate([p[0] for p in parts])
+        if opponents:
+            for k, other in enumerate(opponents):
+                rows = np.flatnonzero(owner == k)
+                for start in range(0, len(rows), CHUNK):
+                    piece = rows[start:start + CHUNK]
+                    with torch.autocast(at.type, dtype=torch.bfloat16, enabled=autocast):
+                        lp, _, _ = other(torch.from_numpy(obs[piece]).to(at), torch.from_numpy(masks[piece]).to(at))
+                    log_probs[piece] = lp.float().cpu().numpy()
+        search.expand(log_probs, np.concatenate([p[1] for p in parts]))
 
 class Searcher(Network):
     """The network, judging trades and looking ahead before each move. It offers or counters only with the deal the
@@ -40,9 +55,10 @@ class Searcher(Network):
     uses_state = True
 
     def __init__(self, model, device, simulations=64, worlds=4, considered=16, greedy=False, seed=0, temperature=1.0,
-                 critics=None, margin=0.01, value_scale=0.1, rescale=True, symmetries=6, exact=False):
+                 critics=None, margin=0.01, value_scale=0.1, rescale=True, symmetries=6, exact=False, opponents=None):
         super().__init__(model, device, greedy, seed, temperature)
         self.simulations, self.worlds, self.considered, self.critics = simulations, worlds, considered, critics
+        self.opponents = opponents
         self.scaling = dict(value_scale=value_scale, rescale=rescale, exact=exact)
         self.judge = Judge(model, device, margin=margin, symmetries=symmetries, seed=seed)
         self.rng = np.random.default_rng(seed)
@@ -59,7 +75,7 @@ class Searcher(Network):
         if self.simulations:
             search = buffer.search(games.astype(np.uint64), self.simulations, self.worlds, self.considered,
                                    seed=int(self.rng.integers(1 << 62)), noise=not self.greedy, **self.scaling)
-            _, picked, _ = run(search, self.model, self.device, critics=self.critics)
+            _, picked, _ = run(search, self.model, self.device, critics=self.critics, opponents=self.opponents)
         searched = (picked >= 0) & ~np.isin(actions, (deals.OFFER, deals.COUNTER))
         actions[searched], offers[searched] = picked[searched], 0
         self.judge_trades(obs, masks, forbidden, counts, buffer, games, actions, offers, picked)

@@ -46,6 +46,18 @@ body {
 .vp { font-weight: 900; font-size: 20px; }
 .badge { font-size: 11px; padding: 1px 6px; border-radius: 8px; background: #eef1f6; color: var(--ink); }
 .answer { font-size: 12px; font-weight: 700; }
+#analysis { padding: 10px 12px; font-size: 13px; display: none; }
+#analysis h3 { margin: 0 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.4px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; }
+#analysis .chance { display: flex; height: 18px; border-radius: 9px; overflow: hidden; margin: 4px 0 8px; font-size: 11px; font-weight: 800; color: #fff; }
+#analysis .chance span { display: flex; align-items: center; justify-content: center; min-width: 0; }
+#analysis .moves { list-style: none; margin: 0 0 8px; padding: 0; }
+#analysis .moves li { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; border-bottom: 1px solid #f2f4f8; }
+#analysis .moves li.pick { font-weight: 800; }
+#analysis .note { color: var(--muted); font-size: 12px; }
+#review { display: none; align-items: center; gap: 6px; }
+#games { position: absolute; top: 56px; right: 16px; z-index: 5; max-height: 60vh; overflow-y: auto; padding: 8px; display: none; min-width: 300px; }
+#games .game { display: flex; justify-content: space-between; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+#games .game:hover { background: #eef1f6; }
 #log { flex: 1; overflow-y: auto; padding: 10px 12px; font-size: 14px; min-height: 0; }
 #log .event { padding: 3px 0; border-bottom: 1px solid #f2f4f8; }
 #log .who { font-weight: 800; }
@@ -135,6 +147,8 @@ svg .pulse { animation: pulse 1.2s ease-in-out infinite; }
     <span class="grow"></span>
     <label>Pace <input id="pace" type="range" min="150" max="2000" step="50" value="700"></label>
     <button id="pause">Pause</button>
+    <span id="review"><button id="back">◀</button><span id="where"></span><button id="forward">▶</button></span>
+    <button id="reviewbtn">Review games</button>
     <button id="newgame">New game</button>
   </div>
   <div id="board-wrap">
@@ -143,10 +157,12 @@ svg .pulse { animation: pulse 1.2s ease-in-out infinite; }
     <div id="banner" class="panel"></div>
     <div id="offer" class="panel"></div>
     <div id="trade" class="panel"></div>
+    <div id="games" class="panel"></div>
     <div id="over"><div class="panel"><h2 id="winner"></h2><button class="primary" id="again">Play again</button></div></div>
   </div>
   <div id="side">
     <div id="players" class="panel"></div>
+    <div id="analysis" class="panel"></div>
     <div id="log" class="panel"></div>
   </div>
   <div id="bottom">
@@ -162,6 +178,7 @@ const TERRAIN = { hills: "#c8643b", forest: "#2f7d32", pasture: "#8fd16a", field
 const COLORS = ["#1e88e5", "#e53935", "#fb8c00", "#43a047"];
 const R = 52, XS = R * Math.sqrt(3) / 2, YS = R / 2;
 let give = [0, 0, 0, 0, 0], get = [0, 0, 0, 0, 0];
+let analysis = null, analysing = false, analysedAt = null;
 let view = null, mode = null, paused = false, timer = null, busy = false, bankGive = null, dismissed = null, chosen = [0, 0, 0, 0, 0];
 
 const $ = (id) => document.getElementById(id);
@@ -201,7 +218,7 @@ async function act(code, deal) {
 
 function schedule() {
   clearTimeout(timer);
-  if (!view || paused || view.winner != null || view.toAct == null || view.toAct === view.human) return;
+  if (!view || paused || view.review || view.winner != null || view.toAct == null || view.toAct === view.human) return;
   const wait = +$("pace").value;
   timer = setTimeout(async () => {
     if (busy) return schedule();
@@ -285,6 +302,7 @@ function drawBoard() {
     const [x, y] = vs[m.vertex];
     svg.append(el("svg:circle", { cx: x, cy: y, r: kind === "city" ? 16 : 11, fill: "rgba(255,255,255,0.85)", stroke: COLORS[view.human], "stroke-width": 3, class: "target pulse", on: { click: () => act(m.code) } }));
   }
+  markAnalysis(svg, vs, hs);
 }
 
 function drawPlayers() {
@@ -529,12 +547,73 @@ function drawBanner() {
   box.style.display = text ? "flex" : "none";
 }
 
+async function analyse() {
+  if (!view || !view.analysable || analysing) return;
+  analysing = true; drawAnalysis();
+  const at = view.record;
+  try { analysis = await call("/api/analysis", {}); analysedAt = at; } catch (e) { analysis = { error: e.message }; analysedAt = at; }
+  analysing = false;
+  if (view.record === at) render(); else { analysis = null; drawAnalysis(); }
+}
+
+function drawAnalysis() {
+  const box = $("analysis");
+  if (!view || !view.analysable) { box.style.display = "none"; return; }
+  box.style.display = "block";
+  const button = el("button", { text: analysing ? "Thinking…" : "Analyse", on: { click: analyse } });
+  button.disabled = analysing || view.toAct == null;
+  const kids = [el("h3", {}, [el("span", { text: "Analysis" }), button])];
+  if (!analysis) kids.push(el("div", { class: "note", text: view.toAct == null ? "Nothing to decide here." : "See how the bot reads this position: its favourite moves, each player's chance of winning, and what its search would play." }));
+  else if (analysis.error) kids.push(el("div", { class: "note", text: analysis.error }));
+  else if (analysis.actor == null) kids.push(el("div", { class: "note", text: "Nothing to decide here." }));
+  else {
+    kids.push(el("div", { class: "note", text: `${who(analysis.actor)} to move · chance of winning` }));
+    kids.push(el("div", { class: "chance" }, analysis.chance.map((c, s) => el("span", { style: `width:${(c * 100).toFixed(1)}%;background:${COLORS[s]}`, text: c > 0.12 ? `${Math.round(c * 100)}%` : "" }))));
+    const pick = analysis.search && analysis.search.pick.code;
+    kids.push(el("div", { class: "note", text: "Network's instinct" }));
+    kids.push(el("ul", { class: "moves" }, analysis.network.map((m) => el("li", { class: m.code === pick ? "pick" : "" }, [el("span", { text: m.text }), el("span", { text: `${Math.round(m.p * 100)}%` })]))));
+    if (analysis.search) {
+      const s = analysis.search;
+      kids.push(el("div", { class: "note", text: `Search (${s.simulations} simulations${s.opponents ? `, past selves as opponents` : ""}) plays` }));
+      kids.push(el("ul", { class: "moves" }, s.moves.map((m) => el("li", { class: m.code === pick ? "pick" : "" }, [el("span", { text: m.text }), el("span", { text: `${Math.round(m.p * 100)}%` })]))));
+    }
+  }
+  box.replaceChildren(...kids);
+}
+
+function markAnalysis(svg, vs, hs) {
+  if (!analysis || analysis.actor == null || analysedAt !== view.record) return;
+  const place = (m) => m.vertex != null ? vs[m.vertex] : m.edge != null ? view.geometry.edges[m.edge].map((v) => vs[v]).reduce((a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]) : m.hex != null ? hs[m.hex] : null;
+  const ring = (m, color, dash) => { const p = place(m); if (p) svg.append(el("svg:circle", { cx: p[0], cy: p[1], r: R * 0.32, fill: "none", stroke: color, "stroke-width": 5, "stroke-dasharray": dash, "pointer-events": "none" })); };
+  if (analysis.network[0]) ring(analysis.network[0], "#ffffff", "6 5");
+  if (analysis.search) ring(analysis.search.pick, "#f2b705", "");
+}
+
+async function showGames() {
+  const box = $("games");
+  if (box.style.display === "block") { box.style.display = "none"; return; }
+  const games = await call("/api/games");
+  box.replaceChildren(...(games.length ? games.map((g) => el("div", { class: "game", on: { click: () => review(g.index, g.moves) } }, [
+    el("span", { text: g.time }), el("span", { text: `${g.winner == null ? "unfinished" : g.winner === g.human ? "you won" : "bot won"} · ${g.points.join("–")}` })])) :
+    [el("div", { class: "note", style: "padding:8px", text: "No games logged yet: games you play here are kept automatically." })]));
+  box.style.display = "block";
+}
+
+async function review(index, step, toward = 1) {
+  clearTimeout(timer); $("games").style.display = "none";
+  view = await call("/api/review", { index, step, toward }); analysis = null; mode = null; render();
+}
+
 function render() {
   if (!view) return;
+  if (analysedAt !== view.record) analysis = null;
+  const rv = view.review;
+  $("review").style.display = rv ? "flex" : "none";
+  if (rv) $("where").textContent = `move ${rv.step} of ${rv.total}`;
   const r = view.rules;
   $("rules").textContent = `${r.points} points · discard over ${r.discardLimit}` + (r.friendlyRobber ? " · friendly robber" : "") + (r.balancedDice ? " · balanced dice" : "") + (r.trading ? "" : " · no trading");
   $("roll").textContent = view.lastRoll ?? "–";
-  drawBoard(); drawPlayers(); drawLog(); drawHand(); drawActions(); drawTrade(); drawOffer(); drawBanner();
+  drawBoard(); drawPlayers(); drawAnalysis(); drawLog(); drawHand(); drawActions(); drawTrade(); drawOffer(); drawBanner();
   if (view.winner != null) {
     $("winner").textContent = view.winner === view.human ? "You won!" : `${who(view.winner)} won`;
     $("over").style.display = "grid";
@@ -543,6 +622,9 @@ function render() {
 
 async function newGame() { clearTimeout(timer); view = await call("/api/new", {}); mode = null; render(); schedule(); }
 $("newgame").onclick = newGame;
+$("reviewbtn").onclick = showGames;
+$("back").onclick = () => view.review && review(view.review.index, view.review.step - 1, -1);
+$("forward").onclick = () => view.review && review(view.review.index, view.review.step + 1, 1);
 $("again").onclick = newGame;
 $("pause").onclick = () => { paused = !paused; $("pause").textContent = paused ? "Resume" : "Pause"; schedule(); };
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") { mode = null; render(); } });

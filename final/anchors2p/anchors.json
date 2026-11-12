@@ -1,0 +1,12 @@
+{
+  "players": 2,
+  "rules": "colonist-1v1",
+  "trading": false,
+  "games": 256,
+  "elo": {
+    "2p-no-trading-s1-iter_00250.pt": 861.0095856693475,
+    "2p-no-trading-s1-iter_01000.pt": 986.8021145729477,
+    "2p-no-trading-s1-iter_02750.pt": 1067.1604357015947,
+    "2p-no-trading-s1-iter_05500.pt": 1085.02786405611
+  }
+}

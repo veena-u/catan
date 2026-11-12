@@ -9,10 +9,11 @@ from pathlib import Path
 
 
 import numpy as np
+import torch
 
 import catan
 from train.agents import Network, Random
-from train.search import Searcher
+from train.search import Searcher, run
 from train.evaluate import RULE_SETS, rules_of
 from train.features import (
     ANSWERS_AT, BUDGET_LEFT, LAST_AT, LAST_TRADED, OFFERS_MADE, PROTECTED_AT, RATES_AT, TRADE_AT,
@@ -47,13 +48,101 @@ def cards(counts):
     return ", ".join(named) if named else "anything"
 
 class Session:
-    def __init__(self, args, agent):
+    def __init__(self, args, agent, model=None, at=None, opponents=None):
         self.args, self.agent = args, agent
+        self.model, self.at, self.opponents = model, at, opponents
         self.lock = threading.Lock()
         self.rules = rules_of(args)
+        self.reviewing = None
         self.new(args.seed, args.seat)
 
+    def label(self, code, actor):
+        """A move in words, with where it is on the board."""
+        code = int(code)
+        name, start, _, target = KIND_RUNS[KINDS[code]]
+        i, n, move = code - start, self.args.players, {"code": int(code), "kind": name}
+        if target == "corner":
+            move["vertex"], move["text"] = i, f"{name} on corner {i}"
+        elif target == "edge":
+            move["edge"], move["text"] = i, f"{name} on edge {i}"
+        elif target == "hex":
+            terrain, token = TERRAINS[self.game.observe_as(0)[128 + i]], self.game.observe_as(0)[147 + i]
+            move["hex"], move["text"] = i, f"{name} to the {terrain}" + (f" {token}" if token else "")
+        elif target == "resource":
+            move["text"] = f"{name}: {RESOURCES[i]}"
+        elif target == "player":
+            move["text"] = f"{name} {NAMES[(actor + i + 1) % n]}"
+        elif target == "resource pair":
+            give, get = BANK_PAIRS[i]
+            move["text"] = f"trade {RESOURCES[give]} for {RESOURCES[get]}"
+        else:
+            move["text"] = name
+        return move
+
+    def analysis(self, simulations=256):
+        """How the network sees the position: its favourite moves, everyone's chance of winning, and what the search
+        with past selves as opponents would play."""
+        if self.model is None:
+            raise ValueError("start the viewer with --checkpoint to analyse positions")
+        actor, n = self.game.to_act(), self.args.players
+        if actor is None or self.game.winner() is not None:
+            return {"actor": None}
+        obs, mask = self.game.observe()
+        with torch.no_grad():
+            lp, v, _ = self.model(torch.from_numpy(obs[None]).to(self.at), torch.from_numpy(mask[None]).to(self.at))
+        probs, values = lp.float().exp().cpu().numpy()[0], v.float().cpu().numpy()[0]
+        chance = [float((values[(seat - actor) % n] * (n - 1) + 1) / n) for seat in range(n)]
+        top = [c for c in np.argsort(-probs)[:6] if probs[c] > 0.005]
+        out = {"actor": actor, "chance": chance, "network": [{**self.label(c, actor), "p": float(probs[c])} for c in top]}
+        if simulations and len(self.game.legal()) > 1:
+            single = catan.Buffer(1, max_decisions=1 << 30, players=n)
+            single.load(0, self.game)
+            search = single.search(np.zeros(1, np.uint64), simulations, 4, 16, seed=random.randrange(1 << 62), noise=False,
+                                   value_scale=0.1, rescale=True)
+            policy, picked, value = run(search, self.model, self.at, opponents=self.opponents)
+            if picked[0] >= 0:
+                improved = [c for c in np.argsort(-policy[0])[:4] if policy[0][c] > 0.005]
+                out["search"] = {"pick": self.label(int(picked[0]), actor), "simulations": simulations,
+                                 "opponents": len(self.opponents or []),
+                                 "moves": [{**self.label(c, actor), "p": float(policy[0][c])} for c in improved]}
+        return out
+
+    def games(self):
+        """The logged games, newest first."""
+        path = Path(self.args.log) if self.args.log else None
+        if path is None or not path.exists():
+            return []
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        return [{"index": i, "time": r["time"], "human": r["human"], "winner": r["winner"], "points": r["points"],
+                 "moves": len([c for c in r["record"].split(";")[2].split(",") if c])} for i, r in enumerate(rows)][::-1]
+
+    def review(self, index, step, toward=1):
+        """Put the board where a logged game stood after `step` of its moves (chance included), moved on to the
+        nearest decision in the direction `toward` (+1 or -1), since rolls and steals have nothing to analyse."""
+        rows = [json.loads(line) for line in Path(self.args.log).read_text().splitlines() if line.strip()]
+        entry = rows[int(index)]
+        players, seed, codes = entry["record"].split(";")
+        codes = [int(c) for c in codes.split(",") if c]
+        step = max(0, min(int(step), len(codes)))
+        chance = lambda k: self._replay(players, seed, codes, k).to_act() is None and 0 < k < len(codes)
+        while chance(step):
+            step += 1 if toward >= 0 else -1
+        if getattr(self, "game", None) is not None and self.reviewing is None and not self.logged and self.game.steps() > 0:
+            self.log()
+        self.game = self._replay(players, seed, codes, step)
+        self.human, self.seed, self.logged = int(entry["human"]), int(seed), True
+        self.events, self.read, self.last_roll, self.victim, self.mover, self.trade = [], 0, None, None, 0, None
+        self.narrate()
+        self.reviewing = {"index": int(index), "step": step, "total": len(codes), "time": entry["time"]}
+
+    def _replay(self, players, seed, codes, step):
+        game = catan.Game(int(seed), int(players), rules=self.rules)
+        for code in codes[:step]:
+            game.step(code, None)
+        return game
+
     def new(self, seed=None, seat=None):
+        self.reviewing = None
         if getattr(self, "game", None) is not None and not self.logged and self.game.steps() > 0:
             self.log()
         self.logged = False
@@ -68,6 +157,8 @@ class Session:
         return (self.human + relative) % self.args.players
 
     def act(self, code, deal=None):
+        if self.reviewing is not None:
+            raise ValueError("reviewing a finished game: start a new one to play")
         if self.game.to_act() != self.human or code not in self.game.legal():
             raise ValueError("that move is not yours to make now")
         if deal is not None and (code not in (OFFER, COUNTER) or len(deal) != 5):
@@ -76,7 +167,7 @@ class Session:
 
     def step(self):
         actor = self.game.to_act()
-        if actor is None or actor == self.human:
+        if self.reviewing is not None or actor is None or actor == self.human:
             return
         obs, mask = self.game.observe()
         listed = self.game.forbidden()
@@ -319,6 +410,7 @@ class Session:
             "lastRoll": self.last_roll,
             "moves": self.moves(), "events": self.events[-60:], "record": self.game.record(),
             "forbidden": self.game.forbidden() if self.game.to_act() == self.human else [],
+            "review": self.reviewing, "analysable": self.model is not None,
             "offerBoard": None if self.trade is None else {**self.trade, "answers": sorted(self.trade["answers"].values(), key=lambda e: e["seat"])},
         }
 
@@ -343,6 +435,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/view":
             with self.session.lock:
                 return self.reply(200, self.session.view())
+        if self.path == "/api/games":
+            with self.session.lock:
+                return self.reply(200, self.session.games())
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -357,6 +452,10 @@ class Handler(BaseHTTPRequestHandler):
                     session.act(int(body["code"]), body.get("deal"))
                 elif self.path == "/api/step":
                     session.step()
+                elif self.path == "/api/analysis":
+                    return self.reply(200, session.analysis(int(body.get("simulations", session.args.analysis))))
+                elif self.path == "/api/review":
+                    session.review(body["index"], body.get("step", 0), body.get("toward", 1))
                 else:
                     return self.reply(404, {"error": "not found"})
                 return self.reply(200, session.view())
@@ -378,18 +477,25 @@ def main():
     parser.add_argument("--instinct", action="store_true",
                         help="the network trades by instinct too, instead of offering, countering and accepting only what it judges good for both sides")
     parser.add_argument("--log", default="games/played.jsonl", help="where every game against you is kept; '' keeps none")
+    parser.add_argument("--opponents", nargs="*", default=[],
+                        help="past networks that play the other players' moves inside the search (the strongest setting); "
+                             "used for the bot's moves with --search and for analysis")
+    parser.add_argument("--analysis", type=int, default=256, metavar="SIMULATIONS", help="simulations the analysis searches")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    model, at, opponents = None, None, None
+    if args.checkpoint:
+        at = device()
+        model = load(args.checkpoint, at)
+        opponents = [load(p, at) for p in args.opponents] or None
     if args.checkpoint and not args.instinct:
-        at = device()
-        agent = Searcher(load(args.checkpoint, at), at, args.search, greedy=args.greedy, temperature=args.temperature)
+        agent = Searcher(model, at, args.search, greedy=args.greedy, temperature=args.temperature, opponents=opponents)
     elif args.checkpoint:
-        at = device()
-        agent = Network(load(args.checkpoint, at), at, greedy=args.greedy, temperature=args.temperature)
+        agent = Network(model, at, greedy=args.greedy, temperature=args.temperature)
     else:
         agent = Random(0, kinds=True)
-    Handler.session = Session(args, agent)
+    Handler.session = Session(args, agent, model, at, opponents)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     url = f"http://127.0.0.1:{args.port}/"
     print(f"playing at {url} ({'against ' + args.checkpoint if args.checkpoint else 'against a random player'})")

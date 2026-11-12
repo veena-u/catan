@@ -129,6 +129,49 @@ def to_absolute(relative, actors, players):
     absolute[:, :players] = relative[:, :players].gather(1, index)
     return absolute
 
+RACE_STEPS, RACE_BINS = (1, 2), 17  # points to gain; turns 0..15, then 16 or more
+RACE_END = RACE_BINS  # the game ends first
+
+def race_targets(before, after, rolls, last_rolls, done):
+    """For every step and seat, how many turns until that seat has gained 1 and 2 more points: a class (a turn
+    count, or RACE_END if the game is over first) where it happened within this rollout, else -1 with how many
+    turns had passed by the rollout's end (it took at least that long)."""
+    rounds, n, seats = before.shape
+    steps = np.array(RACE_STEPS, np.float32)
+    known = np.full((rounds, n, seats, len(steps)), -1, np.int64)
+    least = np.zeros((rounds, n, seats, len(steps)), np.int64)
+    for t in range(rounds):
+        aim = before[t][:, :, None] + steps
+        reached = np.zeros((n, seats, len(steps)), bool)
+        alive = np.ones(n, bool)
+        for u in range(t, rounds):
+            when = rolls[u] - rolls[t]  # the points came during step u, in the turn under way then
+            hit = alive[:, None, None] & ~reached & (after[u][:, :, None] >= aim)
+            known[t][hit] = np.broadcast_to(np.clip(when, 0, RACE_BINS - 1)[:, None, None], hit.shape)[hit]
+            reached |= hit
+            over = alive & done[u]
+            first = over[:, None, None] & ~reached
+            known[t][first] = RACE_END
+            reached |= over[:, None, None]
+            alive &= ~done[u]
+        open_ = ~reached
+        least[t] = np.broadcast_to(np.clip(last_rolls - rolls[t], 0, RACE_BINS - 1)[:, None, None], open_.shape)
+        least[t][~open_] = 0
+    return known, least
+
+def race_loss(logits, known, least, actors, players):
+    """Cross-entropy where the turn count is known, and where it isn't, the chance it takes at least as long as had
+    passed (or never comes before the game ends)."""
+    index = (torch.arange(players, device=logits.device) + actors[:, None]) % players
+    known = known[:, :players].gather(1, index[:, :, None].expand(-1, -1, known.shape[-1]))
+    least = least[:, :players].gather(1, index[:, :, None].expand(-1, -1, least.shape[-1]))
+    log_p = logits[:, :players].log_softmax(-1)
+    seen = known >= 0
+    exact = -log_p.gather(-1, known.clamp(min=0)[..., None]).squeeze(-1)
+    later = torch.arange(RACE_BINS + 1, device=logits.device) >= least[..., None]
+    censored = -torch.logsumexp(log_p.masked_fill(~later, -1e9), -1)
+    return torch.where(seen, exact, censored).mean()
+
 def to_relative(absolute, actors, players):
     relative = torch.zeros_like(absolute)
     index = (torch.arange(players, device=absolute.device) + actors[:, None]) % players
@@ -159,6 +202,7 @@ class Critics(nn.Module):
         self.hands = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, HIDDEN))
         self.answers = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, (SEATS - 1) * ANSWERS))
         self.points = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, SEATS))
+        self.race = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, SEATS * len(RACE_STEPS) * (RACE_BINS + 1)))
         self.accept = nn.Sequential(nn.Linear(width + 2 * deals.RESOURCES, width), nn.GELU(), nn.Linear(width, SEATS - 1))
 
     def privileged(self, summary, hidden):
@@ -174,6 +218,11 @@ class Critics(nn.Module):
         """For an offer about to be made, how likely each other seat is to accept this deal."""
         give, get = (-counts).clamp(min=0).float() / 4, counts.clamp(min=0).float() / 4
         return self.accept(torch.cat([summary.float(), give, get], -1))
+
+    def guess_race(self, summary):
+        """For every seat (the player to act first), turns until it gains 1 and 2 more points: logits over 0..15
+        turns, 16 or more, and the game ending first."""
+        return self.race(summary.float()).view(-1, SEATS, len(RACE_STEPS), RACE_BINS + 1)
 
     def guess_points(self, summary):
         """Every seat's points when the game ends, as a share of the points needed to win; the player to act first."""
@@ -437,8 +486,12 @@ class Rollout:
             return replaced
         search = self.buffer.search(rows.astype(np.uint64), settings["simulations"], settings["worlds"], settings["considered"],
                                     seed=int(self.rng.integers(1 << 62)), value_scale=settings["value_scale"],
-                                    rescale=not settings["fixed"])
-        targets, picked, _ = run(search, self.model, self.at, self.autocast, self.critics if settings["privileged"] else None)
+                                    rescale=not settings["fixed"], exact=settings.get("exact", False))
+        # With varied opponents, the league's past selves play everyone else's moves inside the search (one per imagined
+        # world), so what is learned holds up against several players, not just against a copy of the current network.
+        opponents = [m["model"] for m in self.league.members] if settings.get("varied") and self.league is not None else None
+        targets, picked, _ = run(search, self.model, self.at, self.autocast, self.critics if settings["privileged"] else None,
+                                 opponents=opponents or None)
         found = picked >= 0
         rows, targets, picked = rows[found], targets[found], picked[found]
         stats["looked_ahead"] += len(rows)
@@ -473,6 +526,8 @@ class Rollout:
         offer_counts = torch.zeros(rounds, n, deals.RESOURCES, dtype=torch.int8, device=at)
         points, point_ends = torch.zeros(rounds, n, SEATS, device=at), torch.zeros(rounds, n, SEATS, device=at)
         luck = torch.zeros(rounds, n, SEATS, device=at)
+        race_before, race_after = np.zeros((rounds, n, SEATS), np.float32), np.zeros((rounds, n, SEATS), np.float32)
+        race_rolls = np.zeros((rounds, n), np.int64)
         stats = {"won": 0, "truncated": 0, "first_won": 0, "trades": 0, "league": 0, "league_network_won": 0, "explored": 0,
                  "offer_cards": 0, "offers_built": 0, "looked_ahead": 0, "search_agreed": 0}
         habits = Habits()
@@ -555,11 +610,13 @@ class Rollout:
             for game in np.flatnonzero(TRADED[chosen]):
                 trades.append((t, game, p[game], (p[game] + (chosen[game] - TRADE_WITH) % (SEATS - 1) + 1) % self.players))
             before = self.buffer.points()
+            race_before[t], race_rolls[t] = before, self.buffer.rolls()
             branches = self.buffer.branches(chosen.astype(np.uint16), int(self.rng.integers(1 << 62))) if self.luck else None
             endings = self.buffer.step(chosen, offers)
             if branches is not None:
                 luck[t] = self.lucky(branches, self.buffer.luck())
             progress[t] = self.tensor((self.buffer.points().astype(np.float32) - before))
+            race_after[t] = self.buffer.points()
             for game, winner, _ in endings:
                 done[t, game] = True
                 ends[t, game] = rewards(winner, self.players, points=before[game] if self.rank else None).to(at)
@@ -567,6 +624,7 @@ class Rollout:
                 if winner is not None:
                     final[winner] = max(final[winner], self.points_to_win)
                 point_ends[t, game] = self.tensor(final / self.points_to_win)
+                race_after[t, game] = final
                 if winner is None:
                     stats["truncated"] += 1
                 else:
@@ -592,6 +650,7 @@ class Rollout:
                      learn=learn, responses=responses, offered=offered, offer_choices=offer_choices, offer_masks=offer_masks,
                      offer_counts=offer_counts)
         batch["points_scoring"] = (points, point_ends, point_last)
+        batch["race_record"] = (race_before, race_after, race_rolls, self.buffer.rolls(), done.cpu().numpy())
         if self.luck:
             batch["luck"] = luck
         if search:
@@ -684,8 +743,10 @@ def update(model, critics, optimizer, batch, adv, returns, players, args, autoca
             "answers_right": 0.0, "answers_seen": 0.0, "entropy_kind": 0.0, "entropy_target": 0.0,
             "kept": informative.float().mean().item()}
     steps = 0
+    accumulate = getattr(args, "accumulate", 1)
     for _ in range(args.epochs):
-        for pick in torch.randperm(total, device=own.device).split(args.minibatch):
+        picks = torch.randperm(total, device=own.device).split(args.minibatch)
+        for k, pick in enumerate(picks):
             obs, masks = flat["obs"][pick], flat["masks"][pick]
             symmetry = torch.randint(SYMMETRIES, (len(pick),), device=obs.device) if args.symmetry else None
             with torch.autocast(obs.device.type, dtype=torch.bfloat16, enabled=autocast):
@@ -742,6 +803,10 @@ def update(model, critics, optimizer, batch, adv, returns, players, args, autoca
                     accept_loss = nn.functional.binary_cross_entropy_with_logits(logits[seen], (answers[asked][seen] == 0).float())
                     loss = loss + args.aux_accept * accept_loss
                     logs["accept"] += accept_loss.item()
+            if getattr(args, "aux_race", 0.0) and "race_known" in flat:
+                r_loss = race_loss(critics.guess_race(summary), flat["race_known"][pick], flat["race_least"][pick], actors[pick], players)
+                loss = loss + args.aux_race * r_loss
+                logs["race"] = logs.get("race", 0.0) + r_loss.item()
             if args.aux_points:
                 aim = to_relative(flat["point_returns"][pick], actors[pick], players)[:, seats]
                 points_loss = nn.functional.mse_loss(critics.guess_points(summary)[:, seats], aim)
@@ -773,10 +838,14 @@ def update(model, critics, optimizer, batch, adv, returns, players, args, autoca
                 search_loss = torch.where(s_wants[take] > 0, -lp, -torch.log1p(-lp.exp().clamp(max=1 - 1e-6))).mean()
                 loss = loss + args.offer_search_weight * search_loss
                 logs["offer_search"] += search_loss.item()
-            optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_([*model.parameters(), *critics.parameters()], args.max_grad_norm)
-            optimizer.step()
+            # With --accumulate, several minibatches' gradients are averaged into one step: a bigger batch in the
+            # same memory, for when single minibatches are mostly noise.
+            if k % accumulate == 0:
+                optimizer.zero_grad()
+            (loss / accumulate).backward()
+            if (k + 1) % accumulate == 0 or k + 1 == len(picks):
+                nn.utils.clip_grad_norm_([*model.parameters(), *critics.parameters()], args.max_grad_norm)
+                optimizer.step()
             with torch.no_grad():
                 logs["policy"] += policy_loss.item()
                 logs["value"] += value_loss.item()
@@ -811,6 +880,8 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--minibatch", type=int, default=4096)
+    parser.add_argument("--accumulate", type=int, default=1,
+                        help="minibatches whose gradients are averaged into each optimizer step (a bigger batch in the same memory)")
     parser.add_argument("--clip", type=float, default=0.2)
     parser.add_argument("--lam", type=float, default=0.95)
     parser.add_argument("--gamma", type=float, default=1.0,
@@ -885,11 +956,18 @@ def main():
     parser.add_argument("--lookahead-worlds", type=int, default=2, help="deals of the hidden cards each search imagines")
     parser.add_argument("--lookahead-considered", type=int, default=8, help="root moves sequential halving starts from")
     parser.add_argument("--lookahead-value-scale", type=float, default=0.1, help="how strongly better Q-values outweigh the prior")
+    parser.add_argument("--lookahead-varied", action="store_true",
+                        help="inside the lookahead, the league's past selves play the other players' moves (needs --league)")
+    parser.add_argument("--lookahead-exact", action="store_true",
+                        help="value each roll, steal and draw in the lookahead by all its outcomes at their odds (python -m train.search --exact)")
     parser.add_argument("--lookahead-fixed", action="store_true",
                         help="read Q-values on their own scale instead of stretching each node's to [0, 1]")
     parser.add_argument("--lookahead-privileged", action="store_true",
                         help="value the imagined worlds with the critic that sees every hand (needs --privileged)")
     parser.add_argument("--search-weight", type=float, default=1.0, help="weight of learning the searched moves' improved policy")
+    parser.add_argument("--aux-race", type=float, default=0.0,
+                        help="weight of predicting, for every seat, how many turns until it gains 1 and 2 more points "
+                             "(1v1 is a race; training only); 0 is off")
     parser.add_argument("--aux-points", type=float, default=0.0,
                         help="weight of predicting every seat's final points (training only); 0 is off")
     parser.add_argument("--aux-accept", type=float, default=0.0,
@@ -962,7 +1040,8 @@ def main():
                       args.offer_search, args.offer_candidates, args.answer_search, args.search_margin,
                       lookahead=dict(share=args.lookahead, simulations=args.lookahead_simulations, worlds=args.lookahead_worlds,
                                      considered=args.lookahead_considered, privileged=args.lookahead_privileged,
-                                     value_scale=args.lookahead_value_scale, fixed=args.lookahead_fixed)
+                                     value_scale=args.lookahead_value_scale, fixed=args.lookahead_fixed,
+                                     exact=args.lookahead_exact, varied=args.lookahead_varied)
                       if args.lookahead else None,
                       points_to_win=rules.points, lone=args.exploit_lone, symmetries=args.trade_symmetries, stubborn=args.stubborn,
                       refrain=args.refrain, luck=args.luck, judged_deals=args.judged_deals)
@@ -1056,6 +1135,10 @@ def main():
         adv = advantages(values, *scoring, args.lam, args.gamma, luck=batch.pop("luck", None))
         returns = adv + values
         points, point_ends, point_last = batch.pop("points_scoring")
+        race_record = batch.pop("race_record")
+        if args.aux_race:
+            known, least = race_targets(*race_record)
+            batch["race_known"], batch["race_least"] = torch.from_numpy(known).to(at), torch.from_numpy(least).to(at)
         if args.aux_points:
             batch["point_returns"] = advantages(points, scoring[0], point_ends, point_last, torch.zeros_like(points), args.lam) + points
         scale = (1 + (iteration - 1) / args.anneal_steps) ** -args.anneal_power
@@ -1136,6 +1219,8 @@ def main():
         if args.aux_points:
             line += f"  points guess error {logs['points']:.4f}"
             metrics["loss/points"] = logs["points"]
+        if "race" in logs:
+            metrics["loss/race"] = logs["race"]
         if args.upgo:
             metrics["loss/upgo"] = logs["upgo"]
         advantage, counted = stats["trade_advantage"]

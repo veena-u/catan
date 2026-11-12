@@ -282,7 +282,7 @@ impl Buffer {
         }
         let roots: Vec<State> = games.iter().map(|&g| *self.inner.state(g as usize)).collect();
         let config = search::Config { simulations, worlds, considered: considered.max(1), noise, value_scale, rescale, exact };
-        Ok(Search { inner: py.detach(|| search::Search::new(&roots, config, seed)) })
+        Ok(Search { info: Vec::new(), inner: py.detach(|| search::Search::new(&roots, config, seed)) })
     }
 
     fn forbidden<'py>(&self, py: Python<'py>) -> (Bound<'py, numpy::PyArrayDyn<i8>>, Bound<'py, PyArray1<u8>>) {
@@ -410,6 +410,8 @@ impl Worlds {
 #[pyclass(module = "catan")]
 struct Search {
     inner: search::Search,
+    /// For the last leaves: whether an opponent decides there, and the imagined world it is in.
+    info: Vec<(bool, u8)>,
 }
 
 #[pymethods]
@@ -423,6 +425,7 @@ impl Search {
     fn leaves<'py>(&mut self, py: Python<'py>) -> (Bound<'py, PyArray2<u8>>, Bound<'py, PyArray2<bool>>, Bound<'py, numpy::PyArrayDyn<u8>>, Bound<'py, PyArray1<u64>>) {
         let inner = &mut self.inner;
         let leaves = py.detach(|| inner.leaves());
+        self.info = leaves.iter().map(|(_, l)| (l.opponent, l.world)).collect();
         let k = leaves.len();
         let mut bytes = Vec::with_capacity(k * OBSERVATION_BYTES);
         let mut hidden = Vec::with_capacity(k * (MAX_PLAYERS - 1) * 10);
@@ -439,6 +442,38 @@ impl Search {
             PyArray1::from_vec(py, hidden).reshape(vec![k, MAX_PLAYERS - 1, 10]).expect("sizes match"),
             rows,
         )
+    }
+
+    /// Per root, the raw statistics of the search: visits and the root player's mean value through each move (NaN
+    /// where unvisited) over every move, the network's value of the root, and whether the root was searched.
+    fn root_stats<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray2<u32>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<bool>>) {
+        let n = self.inner.len();
+        let (mut visits, mut q) = (vec![0u32; n * ACTIONS], vec![f32::NAN; n * ACTIONS]);
+        let (mut raw, mut searched) = (vec![0f32; n], vec![false; n]);
+        for r in 0..n {
+            if let Some((codes, v, means, value)) = self.inner.root_stats(r) {
+                for ((&c, &count), mean) in codes.iter().zip(&v).zip(&means) {
+                    visits[r * ACTIONS + usize::from(c)] = count;
+                    if let Some(m) = mean {
+                        q[r * ACTIONS + usize::from(c)] = *m;
+                    }
+                }
+                raw[r] = value;
+                searched[r] = true;
+            }
+        }
+        (
+            PyArray1::from_vec(py, visits).reshape([n, ACTIONS]).expect("sizes match"),
+            PyArray1::from_vec(py, q).reshape([n, ACTIONS]).expect("sizes match"),
+            PyArray1::from_vec(py, raw),
+            PyArray1::from_vec(py, searched),
+        )
+    }
+
+    /// For the last leaves: whether someone other than the root's player decides there, and the imagined world
+    /// (re-deal of the hidden cards) it is in.
+    fn leaf_info<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<bool>>, Bound<'py, PyArray1<u8>>) {
+        (PyArray1::from_iter(py, self.info.iter().map(|i| i.0)), PyArray1::from_iter(py, self.info.iter().map(|i| i.1)))
     }
 
     /// The network's log-probabilities over every move and its values (the player to act first) for the leaves.
@@ -601,7 +636,7 @@ impl Game {
             return Err(PyValueError::new_err("only a player's decision can be searched"));
         }
         let config = search::Config { simulations, worlds, considered: considered.max(1), noise, value_scale, rescale, exact };
-        Ok(Search { inner: search::Search::new(&[self.state], config, seed) })
+        Ok(Search { info: Vec::new(), inner: search::Search::new(&[self.state], config, seed) })
     }
 
     fn settle(&mut self) {
